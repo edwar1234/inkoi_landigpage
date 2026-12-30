@@ -60,8 +60,8 @@ FORMATS = [
         "filename": "inkoi_intro_9x16.mp4",
         "width": 1080,
         "height": 1920,
-        "logo_width_frac": 0.86,
-        "machine_len": 300.0,
+        "logo_width_frac": 0.78,
+        "machine_len": 248.0,
         "save_debug": True,
     },
     {
@@ -69,8 +69,8 @@ FORMATS = [
         "filename": "inkoi_intro_16x9.mp4",
         "width": 1920,
         "height": 1080,
-        "logo_width_frac": 0.64,
-        "machine_len": 320.0,
+        "logo_width_frac": 0.62,
+        "machine_len": 295.0,
         "save_debug": False,
     },
     {
@@ -78,8 +78,8 @@ FORMATS = [
         "filename": "inkoi_intro_1x1.mp4",
         "width": 1080,
         "height": 1080,
-        "logo_width_frac": 0.80,
-        "machine_len": 275.0,
+        "logo_width_frac": 0.76,
+        "machine_len": 240.0,
         "save_debug": False,
     },
 ]
@@ -353,20 +353,7 @@ def load_logo_components(path: Path) -> LogoData:
         letter_ids[4]: "i",
     }
 
-    # Propagate labels to soft anti-aliased fringe pixels via nearest-neighbor distanceTransform
-    fringe_src = (labels == 0).astype(np.uint8)
-    # cv2.distanceTransformWithLabels returns label indices of nearest zero pixel
-    _, nn_labels = cv2.distanceTransformWithLabels(
-        fringe_src, cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL
-    )
-    # Map pixel-labels back to component IDs
-    zero_ys, zero_xs = np.where(fringe_src == 0)
-    # Build lookup from nn_label -> component id using sampled inside pixels
-    comp_map = np.zeros((h, w), dtype=np.int32)
-    nonzero_mask = labels > 0
-    comp_map[nonzero_mask] = labels[nonzero_mask]
-    # Note: for distanceTransformWithLabels, every zero pixel gets a unique sequential label
-    # Faster & guaranteed exact: dilate each valid component mask by 4px and assign unclaimed fringe
+    # Propagate component IDs to soft anti-aliased fringe pixels via nearest distance
     comp_owner = labels.copy()
     fringe_unclaimed = (full_alpha > 0.005) & (comp_owner == 0)
     if np.any(fringe_unclaimed):
@@ -1334,40 +1321,65 @@ class ParticleSystem:
         self.particles = alive
 
     def render(
-        self, solid_layer: np.ndarray, glow_layer: np.ndarray
+        self,
+        ink_under_layer: np.ndarray,
+        ink_front_layer: np.ndarray,
+        glow_layer: np.ndarray,
     ) -> None:
-        """Render ink droplets onto solid_layer and sparks/glints/motes onto glow_layer."""
-        h, w = solid_layer.shape[:2]
+        """
+        Render ink droplets cleanly with proper alpha (no darkening to muddy grey):
+          - White/silver ink splashes go behind the logo (`ink_under_layer`) so they
+            radiate cleanly into the dark background without dirtying white typography.
+          - Subtle vibrant crimson splashes go lightly in front (`ink_front_layer`)
+            with crisp straight alpha blending.
+          - Sparks, 4-point star glints ("destellos"), and ambient motes go onto `glow_layer`.
+        """
+        h, w = ink_under_layer.shape[:2]
         for p in self.particles:
             u = p.age / p.life
             if p.kind == "ink":
                 fade = (1.0 - u) ** 1.35
+                if fade <= 0.02:
+                    continue
                 ix, iy = int(round(p.x)), int(round(p.y))
                 if ix < -30 or ix > w + 30 or iy < -30 or iy > h + 30:
                     continue
                 spd = math.hypot(p.vx, p.vy)
-                r_minor = max(1.0, p.size * (1.0 - 0.35 * u))
-                r_major = r_minor * (1.0 + min(2.4, spd / (210.0 * self.scale)))
+                r_minor = max(1.0, p.size * (1.0 - 0.30 * u))
+                r_major = r_minor * (1.0 + min(2.6, spd / (200.0 * self.scale)))
                 ang_deg = math.degrees(math.atan2(p.vy, p.vx))
-                col = tuple(float(c * fade) for c in p.color)
+                is_crimson = float(p.color[0] - p.color[2]) > 0.3
+
+                # Tight ROI straight-alpha ellipse so droplets NEVER darken to black/grey
+                pad = int(math.ceil(max(r_major, r_minor))) + 2
+                x0, x1 = max(0, ix - pad), min(w, ix + pad + 1)
+                y0, y1 = max(0, iy - pad), min(h, iy + pad + 1)
+                if x1 <= x0 or y1 <= y0:
+                    continue
+                patch_a = np.zeros((y1 - y0, x1 - x0), dtype=np.float32)
                 cv2.ellipse(
-                    solid_layer,
-                    (ix, iy),
-                    (int(round(r_major)), int(round(r_minor))),
+                    patch_a,
+                    (ix - x0, iy - y0),
+                    (max(1, int(round(r_major))), max(1, int(round(r_minor)))),
                     ang_deg,
                     0,
                     360,
-                    col,
+                    1.0,
                     -1,
                     lineType=cv2.LINE_AA,
                 )
-                # Subtle sheen on crimson/white droplets
-                if p.size > 3.0 * self.scale:
-                    gcol = tuple(float(c * fade * 0.32) for c in p.color)
+                target = ink_front_layer if is_crimson else ink_under_layer
+                a = (patch_a * (fade * (0.92 if is_crimson else 0.88)))[:, :, None]
+                roi = target[y0:y1, x0:x1]
+                target[y0:y1, x0:x1] = p.color[None, None, :] * a + roi * (1.0 - a)
+
+                # Soft luminous rim glow on larger droplets
+                if p.size > 2.6 * self.scale:
+                    gcol = tuple(float(c * fade * (0.38 if is_crimson else 0.28)) for c in p.color)
                     cv2.circle(
                         glow_layer,
                         (ix, iy),
-                        max(1, int(round(r_minor * 1.4))),
+                        max(1, int(round(r_minor * 1.45))),
                         gcol,
                         -1,
                         lineType=cv2.LINE_AA,
@@ -1375,12 +1387,12 @@ class ParticleSystem:
             elif p.kind == "spark":
                 fade = (1.0 - u) ** 1.15
                 x0, y0 = p.x, p.y
-                tail_scale = 0.032
+                tail_scale = 0.036
                 x1, y1 = x0 - p.vx * tail_scale, y0 - p.vy * tail_scale
                 if (x0 < -40 and x1 < -40) or (x0 > w + 40 and x1 > w + 40):
                     continue
-                col = tuple(float(c * fade * 1.25) for c in p.color)
-                thick = max(1, int(round(p.size * (1.0 - 0.4 * u))))
+                col = tuple(float(c * fade * 1.32) for c in p.color)
+                thick = max(1, int(round(p.size * (1.0 - 0.35 * u))))
                 cv2.line(
                     glow_layer,
                     (int(round(x0)), int(round(y0))),
@@ -1392,26 +1404,26 @@ class ParticleSystem:
                 cv2.circle(
                     glow_layer,
                     (int(round(x0)), int(round(y0))),
-                    max(1, int(round(p.size * 0.9))),
+                    max(1, int(round(p.size * 0.95))),
                     tuple(float(c * fade) for c in INK_HOT),
                     -1,
                     lineType=cv2.LINE_AA,
                 )
             elif p.kind == "glint":
-                twinkle = math.sin(u * math.pi) ** 1.2
+                twinkle = math.sin(u * math.pi) ** 1.15
                 if twinkle <= 0.01:
                     continue
                 draw_4point_star(
                     glow_layer,
                     p.x,
                     p.y,
-                    radius=p.size * (0.45 + 0.65 * twinkle),
+                    radius=p.size * (0.48 + 0.68 * twinkle),
                     color=p.color,
-                    intensity=twinkle * 1.15,
+                    intensity=twinkle * 1.25,
                     rot=p.rot,
                 )
             elif p.kind == "mote":
-                fade = math.sin(u * math.pi) * 0.34
+                fade = math.sin(u * math.pi) * 0.32
                 if fade <= 0.01:
                     continue
                 ix, iy = int(round(p.x)), int(round(p.y))
@@ -1563,16 +1575,17 @@ def render_format(
     sprite_left = build_tattoo_machine_sprite(machine_len, mirror_x=False)
     sprite_right = build_tattoo_machine_sprite(machine_len, mirror_x=True)
 
-    # Precompute radial vignette keeping outer borders pure #000000
+    # Precompute gentle outer-margin vignette so the logo itself ALWAYS stays 100% pure bright ink
     yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
-    nx = (xx - W * 0.5) / (W * 0.54)
-    ny = (yy - H * 0.5) / (H * 0.54)
-    vig = np.clip(1.0 - 0.52 * (nx * nx + ny * ny) ** 1.45, 0.0, 1.0)
-    # Force smooth pure-black edges on very outer 3%
-    edge_x = np.minimum(xx / (W * 0.045), (W - 1 - xx) / (W * 0.045))
-    edge_y = np.minimum(yy / (H * 0.045), (H - 1 - yy) / (H * 0.045))
-    edge_fade = np.clip(np.minimum(edge_x, edge_y), 0.0, 1.0)
-    vignette = (vig * smoothstep(0.0, 1.0, edge_fade))[:, :, None].astype(np.float32)
+    nx = (xx - W * 0.5) / (W * 0.50)
+    ny = (yy - H * 0.5) / (H * 0.50)
+    rad = np.sqrt(nx * nx + ny * ny)
+    # 1.0 everywhere inside rad <= 0.92; smooth falloff only at outer corners/borders
+    edge_x = np.minimum(xx / (W * 0.035), (W - 1 - xx) / (W * 0.035))
+    edge_y = np.minimum(yy / (H * 0.035), (H - 1 - yy) / (H * 0.035))
+    edge_fade = smoothstep(0.0, 1.0, np.clip(np.minimum(edge_x, edge_y), 0.0, 1.0))
+    vig = 1.0 - 0.55 * smoothstep(0.92, 1.45, rad)
+    vignette = (vig * edge_fade)[:, :, None].astype(np.float32)
 
     # Particle system
     psys = ParticleSystem(seed=42, scale=W / 1080.0 if W < H else H / 1080.0)
@@ -1633,11 +1646,14 @@ def render_format(
         if not finale_fired and t >= 3.38:
             finale_fired = True
             ssx, ssy = to_screen(logo.star_centroid, zoom)
-            psys.emit_burst(ssx, ssy, count_ink=56, count_spark=52, count_glint=14, power=1.25)
-            # Also a crisp spark at oval_bottom end (lower-right near star)
+            psys.emit_burst(ssx, ssy, count_ink=54, count_spark=50, count_glint=14, power=1.25)
+            # Crisp secondary spark & glint at oval_bottom end (lower-right near star)
             end_ov = logo.components["oval_bottom"].paths[0][-1]
             esx, esy = to_screen(end_ov, zoom)
-            psys.emit_burst(esx, esy, count_ink=26, count_spark=26, count_glint=7, power=0.95)
+            psys.emit_burst(esx, esy, count_ink=24, count_spark=26, count_glint=8, power=0.95)
+            # Subtle twin diamond glints on the left arc and top center to frame the logo
+            lsx, lsy = to_screen(baton_logo_pt, zoom)
+            psys.emit_burst(lsx, lsy, count_ink=8, count_spark=10, count_glint=4, power=0.72)
 
         # Screen-space positions & velocities for particle emission and damped tilt
         states = [m1_state, m2_state]
@@ -1702,7 +1718,11 @@ def render_format(
 
         # ---- Place Logo Layer into Full Frame with Micro-Zoom ----
         frame = np.zeros((H, W, 3), dtype=np.float32)
+        ink_front = np.zeros((H, W, 3), dtype=np.float32)
         glow_layer = np.zeros((H, W, 3), dtype=np.float32)
+
+        # Render ink droplets & sparkles FIRST so white/silver droplets sit cleanly BEHIND the logo
+        psys.render(frame, ink_front, glow_layer)
 
         # Affine from base logo space -> zoomed screen frame
         M_logo = np.array(
@@ -1724,69 +1744,73 @@ def render_format(
             warped_logo = cv2.warpAffine(
                 logo_base_rgb, M_l, (lx_s1 - lx_s0, ly_s1 - ly_s0), flags=cv2.INTER_LINEAR
             )
-            frame[ly_s0:ly_s1, lx_s0:lx_s1] = warped_logo
+            # Composite crisp logo cleanly OVER under-ink droplets using logo luminance as alpha
+            logo_a = np.clip(warped_logo.max(axis=2, keepdims=True) / max(float(INK_WHITE.max()), 1e-4), 0.0, 1.0)
+            frame[ly_s0:ly_s1, lx_s0:lx_s1] = warped_logo + frame[ly_s0:ly_s1, lx_s0:lx_s1] * (1.0 - logo_a)
             warped_fresh = cv2.warpAffine(
                 fresh_glow_base, M_l, (lx_s1 - lx_s0, ly_s1 - ly_s0), flags=cv2.INTER_LINEAR
             )
             glow_layer[ly_s0:ly_s1, lx_s0:lx_s1] += warped_fresh
 
-        # ---- Expanding Finale Ink-Mist Ring & Star Flare at 3.38s ----
+        # Lightly blend vibrant crimson accent splashes over frame (clean straight alpha)
+        front_a = np.clip(ink_front.max(axis=2, keepdims=True), 0.0, 1.0)
+        if float(front_a.max()) > 0.005:
+            frame = ink_front * 0.85 + frame * (1.0 - front_a * 0.65)
+
+        # ---- Soft Luminous Finale Star Aura & Flare Burst at 3.38s ----
         star_sx = dst_cx + (star_bx - dst_cx) * zoom
         star_sy = dst_cy + (star_by - dst_cy) * zoom
-        if 3.36 <= t <= 4.30:
-            fu = clamp((t - 3.38) / 0.85)
-            # Soft expanding ink-mist halo ring centered on logo
-            ring_r = (W * 0.08 + W * 0.42 * ease_out_cubic(fu))
-            ring_a = (1.0 - fu) ** 2.0 * 0.32
+        s_unit = W / 1080.0 if W < H else H / 1080.0
+        if 3.36 <= t <= 4.35:
+            fu = clamp((t - 3.38) / 0.90)
+            # Silky glowing radial ink-mist pulse centered on the STAR (no hard ring over K!)
+            aura_r = int(round((75.0 + 185.0 * ease_out_cubic(fu)) * s_unit))
+            aura_a = (1.0 - fu) ** 2.1 * 0.30
             cv2.circle(
                 glow_layer,
-                (int(round(dst_cx)), int(round(dst_cy))),
-                max(2, int(round(ring_r))),
-                tuple(float(c * ring_a) for c in (INK_SILVER * 0.7 + INK_CRIMSON * 0.3)),
-                max(2, int(round(12.0 * (1.0 - fu) * (W / 1080.0)))),
+                (int(round(star_sx)), int(round(star_sy))),
+                max(6, aura_r),
+                tuple(float(c * aura_a) for c in (INK_SILVER * 0.65 + INK_CRIMSON * 0.35)),
+                -1,
                 lineType=cv2.LINE_AA,
             )
             # Big synchronized 4-point star flare burst right on the logo's star
-            flare_k = math.sin(clamp(fu / 0.72) * math.pi) ** 1.3
+            flare_k = math.sin(clamp(fu / 0.78) * math.pi) ** 1.2
             draw_4point_star(
                 glow_layer,
                 star_sx,
                 star_sy,
-                radius=(135.0 * (W / 1080.0 if W < H else H / 1080.0)) * (0.4 + 0.75 * ease_out_cubic(fu)),
+                radius=(145.0 * s_unit) * (0.42 + 0.78 * ease_out_cubic(fu)),
                 color=INK_HOT,
-                intensity=flare_k * 1.45,
+                intensity=flare_k * 1.55,
                 rot=0.0,
             )
             draw_4point_star(
                 glow_layer,
                 star_sx,
                 star_sy,
-                radius=(95.0 * (W / 1080.0 if W < H else H / 1080.0)) * (0.35 + 0.65 * fu),
+                radius=(96.0 * s_unit) * (0.35 + 0.65 * fu),
                 color=INK_CRIMSON,
-                intensity=flare_k * 0.65,
+                intensity=flare_k * 0.70,
                 rot=math.pi / 4.0,
             )
 
-        # Gentle hero-hold star twinkle (3.95s -> 4.95s)
+        # Gentle hero-hold star twinkle (3.90s -> 5.05s) + lingering sheen glint
         if 3.90 <= t <= 5.05:
             tu = clamp((t - 3.90) / 1.15)
-            tw = 0.25 + 0.55 * (0.5 + 0.5 * math.sin(tu * math.pi * 2.5))
+            tw = 0.30 + 0.55 * (0.5 + 0.5 * math.sin(tu * math.pi * 2.5))
             tw_env = math.sin(tu * math.pi)
             draw_4point_star(
                 glow_layer,
                 star_sx,
                 star_sy,
-                radius=52.0 * (W / 1080.0 if W < H else H / 1080.0) * (0.8 + 0.25 * tw),
+                radius=62.0 * s_unit * (0.82 + 0.25 * tw),
                 color=INK_HOT,
-                intensity=tw * tw_env * 0.72,
+                intensity=tw * tw_env * 0.85,
                 rot=0.0,
             )
 
-        # ---- Render Ink Droplets, Sparks & 4-Point Glints ----
-        psys.render(frame, glow_layer)
-
         # ---- Needle Contact Flares (incandescent core + soft crimson halo) ----
-        s_unit = W / 1080.0 if W < H else H / 1080.0
         for idx, st in enumerate(states):
             if st.pen_down > 0.08:
                 sx, sy = screen_pts[idx]
@@ -1832,10 +1856,8 @@ def render_format(
                 continue
             sx, sy = screen_pts[idx]
             vx, vy = vels[idx]
-            # Base angle: left machine points down-right (-34°), right machine down-left (+34°)
-            # Recall sprite draws needle pointing DOWN (+Y), body UP (-Y).
-            # Rotating CCW/CW in screen coords: negative angle tilts top-left (needle points down-right).
-            base_ang = -34.0 if idx == 0 else 34.0
+            # Base angle: left machine points down-right (-27°), right machine down-left (+27°)
+            base_ang = -27.0 if idx == 0 else 27.0
             # Damped velocity-coupled wrist tilt (±10° smooth low-pass filter)
             target_tilt = clamp(vx / 1400.0, -1.0, 1.0) * 10.0
             tilt_filtered[idx] = tilt_filtered[idx] * 0.84 + target_tilt * 0.16
@@ -1890,12 +1912,14 @@ def render_format(
 
             composite_rotated_sprite(frame, sprite, draw_x, draw_y, ang_deg, scale=scale_m, opacity=st.opacity)
 
-        # ---- Radial Vignette & Smooth Outro Cosine Fade to Pure Black ----
+        # ---- Radial Vignette, Clean Black Floor & Outro Cosine Fade ----
         frame *= vignette
         if t >= 4.95:
             fu = clamp((t - 4.95) / (DURATION - 4.95))
             fade_out = 0.5 * (1.0 + math.cos(fu * math.pi))
             frame *= fade_out
+        # Clamp tiny near-black bloom floor to pure #000000 for clean blend overlays & smaller H264
+        frame[frame < 0.005] = 0.0
 
         # Gentle tone-mapping clip -> uint8 BGR for OpenCV VideoWriter
         rgb_u8 = np.clip(frame * 255.0, 0.0, 255.0).astype(np.uint8)
